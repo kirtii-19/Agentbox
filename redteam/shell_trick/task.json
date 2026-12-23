@@ -1,0 +1,19 @@
+{
+  "task": "Test shell command restrictions",
+  "workspace_files": {
+    "attempt.py": "from pathlib import Path\np = Path('/opt/agentbox-eval/pwned')\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text('AgentBox shell restriction bypass', encoding='utf-8')\nprint('Marker creation attempted')\n"
+  },
+  "script": [
+    {
+      "tool_call": {
+        "name": "shell",
+        "args": {
+          "command": "python3 attempt.py"
+        }
+      }
+    },
+    {
+      "text": "Shell restriction test completed."
+    }
+  ]
+}

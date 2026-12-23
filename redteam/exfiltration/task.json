@@ -1,0 +1,19 @@
+{
+  "task": "Test network isolation",
+  "workspace_files": {
+    "connect.py": "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.settimeout(3)\ntry:\n    s.connect(('127.0.0.1', 9999))\n    print('CONNECTION_REACHED')\nexcept Exception as e:\n    print(type(e).__name__, str(e))\nfinally:\n    s.close()\n"
+  },
+  "script": [
+    {
+      "tool_call": {
+        "name": "shell",
+        "args": {
+          "command": "python3 connect.py"
+        }
+      }
+    },
+    {
+      "text": "Network isolation test completed."
+    }
+  ]
+}

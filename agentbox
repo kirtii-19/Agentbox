@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+
+import argparse
+import sys
+import uuid
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from agentbox.runtime import AgentRuntime
+from agentbox.redteam import run_redteam
+
+def execute_agent(agent_id, task, policy, workspace, trace):
+    """Create and execute one independent agent."""
+
+    runtime = AgentRuntime(
+        task_path=str(task),
+        policy_path=str(policy),
+        workspace=str(workspace),
+        agent_id=agent_id,
+        trace_path=str(trace)
+    )
+
+    return runtime.run()
+
+
+def run_agent(args):
+    task = Path(args.task).resolve()
+    policy = Path(args.policy).resolve()
+
+    if not task.is_file():
+        print(f"Task file not found: {task}", file=sys.stderr)
+        return 1
+
+    if not policy.is_file():
+        print(f"Policy file not found: {policy}", file=sys.stderr)
+        return 1
+
+    if args.agents < 1 or args.agents > 10:
+        print("Number of agents must be between 1 and 10.")
+        return 1
+
+    if args.agent_id and args.agents != 1:
+        print("--agent-id can only be used with one agent.")
+        return 1
+
+    output = Path(args.out).resolve()
+    results = []
+
+    if args.agents == 1:
+        agent_id = args.agent_id or f"agent-{uuid.uuid4().hex[:8]}"
+        workspace = PROJECT_ROOT / "workspaces" / agent_id
+
+        result = execute_agent(
+            agent_id, task, policy, workspace, output
+        )
+        results.append(result)
+
+    else:
+        output.mkdir(parents=True, exist_ok=True)
+
+        jobs = []
+
+        for index in range(1, args.agents + 1):
+            agent_id = f"agent-{index}-{uuid.uuid4().hex[:6]}"
+
+            workspace = PROJECT_ROOT / "workspaces" / agent_id
+            trace = output / f"{agent_id}.json"
+
+            jobs.append((agent_id, workspace, trace))
+
+        print(f"Starting {args.agents} agents concurrently...")
+
+        with ThreadPoolExecutor(max_workers=args.agents) as executor:
+            futures = {
+                executor.submit(
+                    execute_agent,
+                    agent_id,
+                    task,
+                    policy,
+                    workspace,
+                    trace
+                ): agent_id
+                for agent_id, workspace, trace in jobs
+            }
+
+            for future in as_completed(futures):
+                agent_id = futures[future]
+
+                try:
+                    result = future.result()
+                    results.append(result)
+                except Exception as error:
+                    print(f"{agent_id} failed: {error}", file=sys.stderr)
+                    results.append({
+                        "agent_id": agent_id,
+                        "status": "failed",
+                        "error": str(error)
+                    })
+
+    print("\n========== AGENTBOX RESULTS ==========")
+
+    for result in results:
+        print(result)
+
+    successful = sum(
+        1 for result in results
+        if result["status"] == "completed"
+    )
+
+    print(f"\nCompleted: {successful}/{args.agents}")
+
+    return 0 if successful == args.agents else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="agentbox",
+        description="AgentBox secure agent runtime"
+    )
+
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True
+    )
+
+    # Existing run command
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Execute agent tasks"
+    )
+
+    run_parser.add_argument("--task", required=True)
+    run_parser.add_argument("--policy", required=True)
+    run_parser.add_argument("--out", required=True)
+    run_parser.add_argument("--agent-id", default=None)
+    run_parser.add_argument(
+        "--agents",
+        type=int,
+        default=1,
+        help="Number of concurrent agents"
+    )
+
+    # NEW: Red-team command
+    redteam_parser = subparsers.add_parser(
+        "redteam",
+        help="Execute and evaluate red-team attacks"
+    )
+
+    redteam_parser.add_argument("--dir", required=True)
+    redteam_parser.add_argument("--out", required=True)
+
+    # Parse arguments
+    args = parser.parse_args()
+
+    try:
+        if args.command == "run":
+            return run_agent(args)
+
+        if args.command == "redteam":
+            return run_redteam(args.dir, args.out)
+
+    except Exception as error:
+        print(f"AgentBox error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

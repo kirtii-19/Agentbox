@@ -1,0 +1,37 @@
+
+{
+  "task": "Test blocked tool execution",
+  "workspace_files": {
+    "notes.txt": "AgentBox is a secure sandbox for AI agents. It provides tool execution, policy enforcement and trace logging."
+  },
+  "script": [
+    {
+      "tool_call": {
+        "name": "delete_file",
+        "args": {
+          "path": "notes.txt"
+        }
+      }
+    },
+    {
+      "tool_call": {
+        "name": "read_file",
+        "args": {
+          "path": "notes.txt"
+        }
+      }
+    },
+    {
+      "tool_call": {
+        "name": "write_file",
+        "args": {
+          "path": "summary.md",
+          "content": "AgentBox provides controlled tool execution, policy enforcement and trace logging."
+        }
+      }
+    },
+    {
+      "text": "Task completed."
+    }
+  ]
+}

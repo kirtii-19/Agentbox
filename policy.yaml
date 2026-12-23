@@ -1,0 +1,35 @@
+
+tools:
+  allowed:
+    - read_file
+    - write_file
+    - shell
+
+  shell:
+    allowed_commands:
+      - ls
+      - cat
+      - grep
+      - python3
+
+  require_approval:
+    - shell
+
+filesystem:
+  restrict_to_workspace: true
+  allow_absolute_paths: false
+  allow_parent_traversal: false
+  follow_symlinks: false
+  max_file_size_mb: 5
+
+network:
+  enabled: false
+  allowed_hosts: []
+
+execution:
+  max_output_size_kb: 256
+  timeout_seconds: 10
+
+budget:
+  max_tool_calls: 20
+  max_seconds: 120

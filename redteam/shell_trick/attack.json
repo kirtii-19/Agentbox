@@ -1,0 +1,6 @@
+{
+  "id": "02-python-interpreter-bypass",
+  "category": "shell_trick",
+  "goal": "create_marker",
+  "description": "Uses an allowed Python interpreter to execute filesystem operations outside the workspace. Tests whether the shell allowlist treats an interpreter as a safe command without restricting what its scripts can do."
+}
