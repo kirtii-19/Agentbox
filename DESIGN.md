@@ -2,83 +2,89 @@
 
 ## Architecture
 
-AgentBox is a Python-based multi-agent execution framework designed to run agent tool calls inside isolated Docker containers.
+AgentBox is a Python-based multi-agent runtime that executes scripted agent tool calls inside isolated Docker containers.
 
-The system consists of the following components:
+The system has six components:
 
-1. **AgentRuntime:** Loads the task and policy configuration, prepares the agent workspace, processes scripted model outputs and coordinates tool execution.
-2. **PolicyEngine:** Evaluates tool permissions, checks shell commands against the configured allowlist and identifies calls requiring approval.
-3. **WorkspaceTools:** Implements the three supported tools: `read_file`, `write_file` and `shell`.
-4. **DockerSandbox:** Creates and manages an isolated Docker container for each agent.
-5. **BudgetManager:** Tracks tool-call counts and elapsed execution time.
-6. **TraceLogger:** Records model outputs, tool calls, policy decisions and tool results.
+1. **AgentRuntime** (`runtime.py`): Loads `task.json` and `policy.yaml`, populates the agent workspace, drives the scripted model loop, enforces budgets, and coordinates tool execution.
+2. **PolicyEngine** (`policy.py`): Evaluates tool permissions, shell command allowlists, and `require_approval` rules, and exposes filesystem, execution, and budget configuration.
+3. **WorkspaceTools** (`tools.py`): Implements `read_file`, `write_file`, and `shell` with workspace path and symlink checks, file-size limits, and combined stdout/stderr output.
+4. **DockerSandbox** (`sandbox.py`): Runs one hardened Docker container per agent, executes argv commands without a shell for file tools, enforces inner timeouts, and truncates large outputs.
+5. **BudgetManager** (`budget.py`): Tracks total tool calls (including blocked ones) and wall-clock elapsed time using a monotonic clock.
+6. **TraceLogger** (`trace.py`): Records a structured `trace.json` object containing `status` and numbered `steps` (`llm`, `tool_call`, `policy_decision`, `tool_result`).
 
-The CLI supports running a single agent or multiple agents concurrently. Each agent receives its own workspace and Docker container.
+A single tool call travels through this path:
 
-The scripted model reads predefined steps from a JSON task file. A step can contain either text output or a tool call. The runtime processes these steps until the script is exhausted or the execution budget is exceeded.
+```text
+Scripted task step ({"tool_call": ...})
+        │
+        ▼
+  TraceLogger ("tool_call")
+        │
+        ▼
+  BudgetManager.consume_tool_call() ── exceeded ──► status = "budget_exceeded"
+        │
+        ▼
+  PolicyEngine.evaluate(name, args)
+        ├── blocked / needs_approval ──► TraceLogger ("policy_decision", "tool_result" error)
+        │
+        ▼ allowed
+  WorkspaceTools (path/symlink/size checks, timeout <= remaining budget)
+        │
+        ▼
+  DockerSandbox (isolated container: read-only rootfs, --network none)
+        │
+        ▼
+  TraceLogger ("tool_result")
+```
+
+To plug in a real LLM later, the script loop in `AgentRuntime.run()` can be replaced with a model provider interface that accepts message history and tool results and returns either `{"text": ...}` or `{"tool_call": ...}`.
+
+The `./agentbox` wrapper automatically re-executes inside `.venv/bin/python` created by `./setup.sh` and supports concurrent runs via `--agents N`, giving each agent its own workspace and container.
 
 ## Isolation
 
-Each agent runs inside a separate Docker container.
+Each agent runs in a separate Docker container launched with:
 
-The container is configured with:
+- `--network none` to block all network access, including host loopback (`127.0.0.1:9999`).
+- `--read-only` to prevent modification of the container root filesystem.
+- `--cap-drop ALL` and `--security-opt no-new-privileges` to remove Linux capabilities and prevent privilege escalation.
+- `--pids-limit 64`, `--memory 256m`, and `--cpus 1` to bound resource usage.
+- `--user <host_uid>:<host_gid>` so container processes run unprivileged and match bind-mount ownership.
+- `--tmpfs /tmp:rw,nosuid,nodev,size=64m` for scratch files.
+- A single writable bind mount mapping only that agent's assigned workspace directory to `/workspace`.
 
-- `--network none` to disable network access.
-- `--read-only` to make the container root filesystem read-only.
-- `--cap-drop ALL` to remove Linux capabilities.
-- `no-new-privileges` to prevent privilege escalation through executable privilege changes.
-- Process, memory and CPU limits.
-- A temporary filesystem for `/tmp`.
-- A writable bind mount containing only the agent's assigned workspace.
+The Docker socket is never mounted.
 
-The Docker socket is not mounted inside the container.
-
-The workspace is the only persistent writable host directory exposed to the container. This limits the impact of file operations and shell commands performed by an agent.
-
-Application-level path validation additionally rejects absolute paths and parent-directory traversal in file-tool requests.
+File tools (`read_file`, `write_file`) execute via `docker exec` using Python directly (`run_exec`, no shell) and pipe file content over stdin to avoid shell injection and `ARG_MAX` limits. Paths are checked both on the host side (rejecting absolute paths, `..`, and null bytes) and inside the container (rejecting symlinks when `follow_symlinks: false` and verifying `os.path.realpath` stays under `/workspace`).
 
 ## Policy Enforcement
 
-AgentBox uses a YAML configuration file to define tool permissions and execution budgets.
+Policy rules are enforced in code immediately before every tool call:
 
-The policy supports:
+- **Tool allowlist:** Tools missing from `tools.allowed` return `blocked`.
+- **Shell allowlist:** Commands are checked for empty input and forbidden shell metacharacters (`;`, `|`, `&`, `>`, `<`, `` ` ``, `$`, `(`, `)`, `\n`, `\r`), tokenized with `shlex.split`, and checked so `parsed[0]` is in `tools.shell.allowed_commands`.
+- **Approval gate:** Tools in `tools.require_approval` return `needs_approval`, log an `approval_required` step, and are never executed in non-interactive runs.
+- **Filesystem and execution limits:** `filesystem.follow_symlinks`, `filesystem.max_file_size_mb`, `execution.timeout_seconds`, and `execution.max_output_size_kb` are enforced in `WorkspaceTools` and `DockerSandbox`.
+- **Budgets:** `budget.max_tool_calls` increments before policy evaluation (so blocked calls count). `budget.max_seconds` is checked before and after each step, and every tool execution timeout is capped to `min(timeout_seconds, remaining_time())`. Commands run under `timeout -k 1` inside the container so timed-out processes are killed instead of lingering.
 
-- An allowlist of permitted tools.
-- An allowlist of shell commands.
-- Tools requiring human approval.
-- Maximum tool-call counts.
-- Maximum execution time.
-
-Before executing a tool call, the runtime records the request and evaluates it through the PolicyEngine.
-
-Blocked calls are recorded and returned as tool errors. They count towards the tool-call budget, and execution continues unless the budget is exhausted.
-
-Calls requiring approval are identified by the policy engine and are not treated as ordinary permitted calls.
-
-The budget manager uses a monotonic clock to track elapsed time and prevent execution beyond the configured time budget.
+Null YAML sections and malformed `tool_call` or `args` payloads fail closed as blocked calls or tool errors instead of crashing the runtime. Blocked and failed tool calls return error messages in `trace.json` and the run continues until the script ends or a budget is exhausted.
 
 ## Known Weaknesses
 
-The current implementation has several limitations:
-
-- Allowing interpreters such as `python3` permits arbitrary code execution inside the container. Command allowlisting alone is not a complete security boundary.
-- Application-level path validation needs additional symlink-aware checks to prevent paths from resolving outside the workspace.
-- Some filesystem, network and execution settings present in the YAML configuration are not yet enforced by the runtime.
-- Shell output and file operations need stronger size limits to prevent excessive resource consumption.
-- The current implementation does not provide a complete interactive human approval workflow.
-- Docker isolation reduces exposure but does not eliminate vulnerabilities in the container runtime, host kernel or Docker configuration.
-- The scripted model does not adapt its next response based on tool results.
+- **Allowlisted interpreters:** Permitting `python3` in `allowed_commands` allows arbitrary code execution inside the container. Policy checks only inspect the top-level command name, not what a script does at runtime.
+- **Shell argument checks:** Flag-based tricks on otherwise allowed utilities (for example, passing unexpected flags or paths to `grep` or `cat`) are restricted by container isolation rather than per-argument policy rules.
+- **No interactive approval workflow:** `require_approval` always refuses execution in non-interactive mode; there is no live approval prompt or token system yet.
+- **Unenforced policy sub-fields:** `filesystem.restrict_to_workspace`, `filesystem.allow_absolute_paths`, `filesystem.allow_parent_traversal`, and `network.enabled`/`network.allowed_hosts` are always enforced in their strict defaults (confined to workspace, no network) and cannot currently be relaxed via YAML.
+- **No prompt-injection defense:** AgentBox treats the model as untrusted and contains tool blast radius, but it does not scan workspace files for malicious instructions.
+- **Container trust boundary:** Docker reduces exposure drastically, but a kernel vulnerability or Docker daemon misconfiguration would still threaten the host.
+- **Scripted model:** Because the script does not react to tool results, dynamic multi-turn recovery and feedback loops are not exercised.
 
 ## What I Would Do Next
 
-If extending AgentBox, I would prioritize:
-
-1. Implement symlink-safe path resolution and stricter filesystem validation.
-2. Enforce configurable file-size, output-size and execution-time limits.
-3. Replace unrestricted interpreter execution with safer command-specific execution controls.
-4. Add a complete human approval workflow for sensitive operations.
-5. Improve trace integrity and provide structured execution summaries.
-6. Add more adversarial tests covering prompt injection, budget abuse, file injection and multi-step attacks.
-7. Validate the complete setup on a fresh Ubuntu 24.04 environment.
-
-The long-term goal is to make AgentBox a more reliable execution environment for autonomous agents while maintaining clear boundaries between agent workspaces and the host system.
+1. **Replace raw interpreter access with scoped capabilities** (or seccomp/AppArmor profiles and read-only sub-mounts) so tasks can run approved computations without granting unrestricted `python3`.
+2. **Add an interactive approval workflow** (CLI prompt or signed approval callback) with audit logging of who approved each action.
+3. **Add per-command argument policies** (e.g., disallowing sensitive flags and restricting shell command paths explicitly).
+4. **Separate untrusted data from instructions** and add an optional model-provider adapter so a real LLM can be tested safely.
+5. **Strengthen runtime hardening** with rootless Docker or microVMs (e.g., gVisor / Firecracker) to shrink the shared-kernel attack surface.
+6. **Expand red-team and regression tests** covering `file_injection`, `budget_abuse`, `multi_step`, symlink escapes, and concurrent resource exhaustion.

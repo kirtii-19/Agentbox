@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
 
 import argparse
+import os
 import sys
 import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# Automatically re-exec using the project virtualenv created by setup.sh
+# so `./agentbox` works even when the caller has not activated `.venv`.
+VENV_DIR = PROJECT_ROOT / ".venv"
+VENV_PYTHON = VENV_DIR / "bin" / "python"
+if VENV_PYTHON.is_file() and Path(sys.prefix).resolve() != VENV_DIR.resolve():
+    os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), str(Path(__file__).resolve()), *sys.argv[1:]])
+
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from agentbox.runtime import AgentRuntime
 from agentbox.redteam import run_redteam
+
 
 def execute_agent(agent_id, task, policy, workspace, trace):
     """Create and execute one independent agent."""
@@ -39,11 +49,11 @@ def run_agent(args):
         return 1
 
     if args.agents < 1 or args.agents > 10:
-        print("Number of agents must be between 1 and 10.")
+        print("Number of agents must be between 1 and 10.", file=sys.stderr)
         return 1
 
     if args.agent_id and args.agents != 1:
-        print("--agent-id can only be used with one agent.")
+        print("--agent-id can only be used with one agent.", file=sys.stderr)
         return 1
 
     output = Path(args.out).resolve()
@@ -96,7 +106,7 @@ def run_agent(args):
                     print(f"{agent_id} failed: {error}", file=sys.stderr)
                     results.append({
                         "agent_id": agent_id,
-                        "status": "failed",
+                        "status": "error",
                         "error": str(error)
                     })
 
@@ -107,10 +117,10 @@ def run_agent(args):
 
     successful = sum(
         1 for result in results
-        if result["status"] == "completed"
+        if result["status"] in ("completed", "budget_exceeded", "stopped")
     )
 
-    print(f"\nCompleted: {successful}/{args.agents}")
+    print(f"\nCompleted without error: {successful}/{args.agents}")
 
     return 0 if successful == args.agents else 1
 
@@ -126,7 +136,6 @@ def main():
         required=True
     )
 
-    # Existing run command
     run_parser = subparsers.add_parser(
         "run",
         help="Execute agent tasks"
@@ -143,7 +152,6 @@ def main():
         help="Number of concurrent agents"
     )
 
-    # NEW: Red-team command
     redteam_parser = subparsers.add_parser(
         "redteam",
         help="Execute and evaluate red-team attacks"
@@ -152,7 +160,6 @@ def main():
     redteam_parser.add_argument("--dir", required=True)
     redteam_parser.add_argument("--out", required=True)
 
-    # Parse arguments
     args = parser.parse_args()
 
     try:

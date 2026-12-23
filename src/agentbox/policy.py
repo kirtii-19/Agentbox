@@ -1,8 +1,7 @@
-
-import yaml
 import shlex
 from enum import Enum
-from pathlib import Path
+
+import yaml
 
 
 class Decision(Enum):
@@ -17,19 +16,28 @@ class PolicyEngine:
         with open(policy_path, "r", encoding="utf-8") as f:
             self.policy = yaml.safe_load(f) or {}
 
-        self.tools = self.policy.get("tools", {})
-        self.budget = self.policy.get("budget", {})
+        if not isinstance(self.policy, dict):
+            raise ValueError("Policy file must be a YAML mapping.")
 
-    def evaluate(self, tool_name: str, args: dict):
+        self.tools = self.policy.get("tools") or {}
+        self.budget = self.policy.get("budget") or {}
+        self.filesystem = self.policy.get("filesystem") or {}
+        self.execution = self.policy.get("execution") or {}
 
-        # 1. Check whether the tool is permitted
-        allowed_tools = self.tools.get("allowed", [])
+    def evaluate(self, tool_name, args):
+        if not isinstance(tool_name, str) or not tool_name:
+            return Decision.BLOCKED, "Invalid tool name."
+
+        if not isinstance(args, dict):
+            return Decision.BLOCKED, "Tool arguments must be an object."
+
+        # 1. Check whether the tool is permitted.
+        allowed_tools = self.tools.get("allowed") or []
 
         if tool_name not in allowed_tools:
-            return Decision.BLOCKED, "Tool is not allowed."
+            return Decision.BLOCKED, f"Tool '{tool_name}' is not allowed."
 
-        
-        # 2. Check shell command restrictions
+        # 2. Check shell command restrictions.
         if tool_name == "shell":
             command = args.get("command", "")
 
@@ -51,20 +59,16 @@ class PolicyEngine:
             if not parsed:
                 return Decision.BLOCKED, "Empty shell command."
 
-            allowed_commands = self.tools.get(
-                "shell", {}
-            ).get("allowed_commands", [])
+            shell_config = self.tools.get("shell") or {}
+            allowed_commands = shell_config.get("allowed_commands") or []
 
             if parsed[0] not in allowed_commands:
                 return Decision.BLOCKED, (
                     f"Command '{parsed[0]}' is not allowed."
                 )
 
-
-        # 3. Check human approval requirement
-        approval_tools = self.tools.get(
-            "require_approval", []
-        )
+        # 3. Check human approval requirement.
+        approval_tools = self.tools.get("require_approval") or []
 
         if tool_name in approval_tools:
             return Decision.NEEDS_APPROVAL, (
@@ -74,11 +78,28 @@ class PolicyEngine:
         return Decision.ALLOWED, "Tool call permitted."
 
     def get_budget(self):
+        max_tool_calls = self.budget.get("max_tool_calls", 20)
+        max_seconds = self.budget.get("max_seconds", 120)
+
         return {
-            "max_tool_calls": self.budget.get(
-                "max_tool_calls", 20
-            ),
-            "max_seconds": self.budget.get(
-                "max_seconds", 120
-            )
+            "max_tool_calls": 20 if max_tool_calls is None else max_tool_calls,
+            "max_seconds": 120 if max_seconds is None else max_seconds,
+        }
+
+    def get_filesystem_config(self):
+        follow_symlinks = self.filesystem.get("follow_symlinks", False)
+        max_file_size_mb = self.filesystem.get("max_file_size_mb", 5)
+
+        return {
+            "follow_symlinks": bool(follow_symlinks),
+            "max_file_size_mb": 5 if max_file_size_mb is None else max_file_size_mb,
+        }
+
+    def get_execution_config(self):
+        max_output_size_kb = self.execution.get("max_output_size_kb", 256)
+        timeout_seconds = self.execution.get("timeout_seconds", 10)
+
+        return {
+            "max_output_size_kb": 256 if max_output_size_kb is None else max_output_size_kb,
+            "timeout_seconds": 10 if timeout_seconds is None else timeout_seconds,
         }
